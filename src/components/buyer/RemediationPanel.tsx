@@ -10,7 +10,7 @@ import {
   Scale, ShieldCheck, Upload, XCircle,
 } from "lucide-react";
 import {
-  DRAWDOWN_STATUS_META, KIND_META, STATUS_META,
+  DRAWDOWN_STATUS_META, STATUS_META,
   type DrawdownAttempt, type RemediationEvidence, type RemediationTask,
 } from "@/lib/remediation";
 import type { BuyerRiskAssessment } from "@/lib/bnpl";
@@ -25,10 +25,9 @@ interface Props {
   onSubmit: (taskId: string, evidence: RemediationEvidence[], note?: string) => void;
   onReview: (taskId: string) => void;
   onRetry: (attemptId: string) => void;
-  onReopen: (taskId: string) => void;
 }
 
-export function RemediationPanel({ tasks, attempts, risk, availableCredit, onSubmit, onReview, onRetry, onReopen }: Props) {
+export function RemediationPanel({ tasks, attempts, risk, availableCredit, onSubmit, onReview, onRetry }: Props) {
   const [activeTask, setActiveTask] = useState<string | null>(null);
   const [references, setReferences] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});

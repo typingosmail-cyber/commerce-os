@@ -37,7 +37,13 @@ import { LimitRequestPanel } from "@/components/buyer/LimitRequestPanel";
 import { AutoRepaymentPanel } from "@/components/buyer/AutoRepaymentPanel";
 import { DueRemindersPanel } from "@/components/buyer/DueRemindersPanel";
 import { RepaymentLedgerPanel } from "@/components/buyer/RepaymentLedgerPanel";
+import { RemediationPanel } from "@/components/buyer/RemediationPanel";
 import { postRepayment, postUnpostedDebits } from "@/lib/repayment-ledger";
+import {
+  clearedSignalIds, loadDrawdowns, loadTasks, recordBlockedDrawdown,
+  reevaluateAfterRemediation, retryDrawdown, reviewTask, submitTask,
+  syncTasks, type RemediationEvidence, type RemediationTask,
+} from "@/lib/remediation";
 import {
   runAutopayForLines, latestAttemptFor, isLineEnrolled, getAutoPayConfig,
   type AutoDebitAttempt,
@@ -59,6 +65,8 @@ export default function BuyerCredit() {
 
   const [orderAmount, setOrderAmount] = useState(150000);
   const [tenure, setTenure] = useState<30 | 60 | 90>(60);
+  const [drawdownSupplier, setDrawdownSupplier] = useState("");
+  const [drawdownReference, setDrawdownReference] = useState("");
   const sim = simulateOrder(profile, orderAmount, tenure);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [autopayTick, setAutopayTick] = useState(0);
@@ -70,7 +78,7 @@ export default function BuyerCredit() {
     [profile, repayTick],
   );
   const auditTrail = useMemo(() => generateAuditTrail(profile), [profile]);
-  const risk = useMemo(() => {
+  const rawRisk = useMemo(() => {
     const metrics = mockBuyerRiskMetrics(profile);
     const report = cachedReport(profile.buyerId);
     return evaluateBuyerRisk(
@@ -80,6 +88,17 @@ export default function BuyerCredit() {
       report ? toBureauMetrics(report) : undefined,
     );
   }, [profile]);
+  const [remediationTasks, setRemediationTasks] = useState<RemediationTask[]>(() => syncTasks(profile.buyerId, rawRisk.signals));
+  const [drawdownAttempts, setDrawdownAttempts] = useState(() => loadDrawdowns(profile.buyerId));
+  useEffect(() => {
+    setRemediationTasks(syncTasks(profile.buyerId, rawRisk.signals));
+    setDrawdownAttempts(loadDrawdowns(profile.buyerId));
+  }, [profile.buyerId, rawRisk]);
+  const clearedIds = useMemo(() => clearedSignalIds(remediationTasks), [remediationTasks]);
+  const risk = useMemo(
+    () => reevaluateAfterRemediation(rawRisk, profile.approvedLimit, clearedIds),
+    [rawRisk, profile.approvedLimit, clearedIds],
+  );
 
   // Auto-run autopay on mount for any next-due installments whose scheduled
   // debit date has arrived. Silent — surfaced via the schedule status column.
@@ -120,29 +139,56 @@ export default function BuyerCredit() {
   }, [profile]);
 
   const requestDrawdown = () => {
-    if (risk.action === "block") {
-      toast({ title: "Drawdowns blocked", description: risk.rationale, variant: "destructive" });
+    if (orderAmount <= 0) {
+      toast({ title: "Enter a valid amount", description: "Drawdown amount must be greater than zero.", variant: "destructive" });
       return;
     }
-    if (risk.action === "freeze_new") {
-      toast({ title: "New drawdowns frozen", description: risk.rationale, variant: "destructive" });
-      return;
-    }
-    if (orderAmount > effectiveAvailable) {
-      toast({
-        title: "Risk-adjusted limit exceeded",
-        description: `Available after risk reductions: ${fmt(effectiveAvailable)}.`,
-        variant: "destructive",
-      });
-      return;
-    }
-    if (!sim.eligible) {
-      toast({ title: "Cannot draw down", description: sim.reason, variant: "destructive" });
+    const blocked = risk.action === "block" || risk.action === "freeze_new" || orderAmount > effectiveAvailable || !sim.eligible;
+    if (blocked) {
+      const reason = risk.action === "block" || risk.action === "freeze_new"
+        ? risk.rationale
+        : orderAmount > effectiveAvailable
+          ? `Requested amount exceeds the risk-adjusted available credit of ${fmt(effectiveAvailable)}.`
+          : sim.reason;
+      setDrawdownAttempts(recordBlockedDrawdown(profile.buyerId, {
+        amount: orderAmount,
+        tenureDays: tenure,
+        supplierName: drawdownSupplier.trim() || "Unspecified supplier",
+        orderRef: drawdownReference.trim() || `REQ-${Date.now().toString(36).toUpperCase()}`,
+        reason,
+      }, risk));
+      toast({ title: "Drawdown blocked", description: "Saved to Remediation so you can resolve the hold and retry this request.", variant: "destructive" });
       return;
     }
     toast({
       title: "Credit Approved ✓",
       description: `${fmt(orderAmount)} disbursed for ${tenure} days @ ${profile.apr}% APR`,
+    });
+  };
+
+  const submitRemediation = (taskId: string, evidence: RemediationEvidence[], note?: string) => {
+    setRemediationTasks(submitTask(profile.buyerId, taskId, evidence, note));
+    toast({ title: "Evidence submitted", description: "The risk desk will review it. The hold remains until accepted." });
+  };
+
+  const simulateRemediationReview = (taskId: string) => {
+    const updated = reviewTask(profile.buyerId, taskId);
+    setRemediationTasks(updated);
+    const result = updated.find((task) => task.id === taskId);
+    toast({
+      title: result?.status === "approved" ? "Evidence accepted" : "More evidence needed",
+      description: result?.deskNote ?? "Review complete.",
+      variant: result?.status === "approved" ? "default" : "destructive",
+    });
+  };
+
+  const retryBlockedDrawdown = (attemptId: string) => {
+    const result = retryDrawdown(profile.buyerId, attemptId, risk, effectiveAvailable);
+    setDrawdownAttempts(result.list);
+    toast({
+      title: result.approved ? "Drawdown approved on retry" : "Drawdown still on hold",
+      description: result.note,
+      variant: result.approved ? "default" : "destructive",
     });
   };
 
@@ -230,6 +276,14 @@ export default function BuyerCredit() {
               {risk.signals.length > 0 && (
                 <Badge variant={risk.action === "block" || risk.action === "freeze_new" ? "destructive" : "secondary"} className="ml-1.5 h-4 px-1.5 text-[10px]">
                   {risk.signals.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="remediation" className="relative">
+              Remediation
+              {(remediationTasks.some((task) => task.status === "open" || task.status === "rejected") || drawdownAttempts.some((attempt) => attempt.status === "blocked" || attempt.status === "awaiting_remediation")) && (
+                <Badge variant="destructive" className="ml-1.5 h-4 px-1.5 text-[10px]">
+                  {remediationTasks.filter((task) => task.status === "open" || task.status === "rejected").length + drawdownAttempts.filter((attempt) => attempt.status === "blocked" || attempt.status === "awaiting_remediation").length}
                 </Badge>
               )}
             </TabsTrigger>
@@ -330,9 +384,20 @@ export default function BuyerCredit() {
                     </div>
                   </div>
 
-                  <Button className="w-full" onClick={requestDrawdown} disabled={!sim.eligible}>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <Label htmlFor="drawdown-supplier" className="text-xs">Supplier</Label>
+                      <Input id="drawdown-supplier" value={drawdownSupplier} onChange={(event) => setDrawdownSupplier(event.target.value)} placeholder="Supplier name" className="mt-1" />
+                    </div>
+                    <div>
+                      <Label htmlFor="drawdown-reference" className="text-xs">PO / invoice reference</Label>
+                      <Input id="drawdown-reference" value={drawdownReference} onChange={(event) => setDrawdownReference(event.target.value)} placeholder="e.g. PO-1042" className="mt-1" />
+                    </div>
+                  </div>
+
+                  <Button className="w-full" onClick={requestDrawdown} disabled={orderAmount <= 0}>
                     <Sparkles className="h-4 w-4 mr-1.5" />
-                    {sim.eligible ? "Request Drawdown" : "Limit Exceeded"}
+                    {risk.action === "block" || risk.action === "freeze_new" || orderAmount > effectiveAvailable || !sim.eligible ? "Save blocked request" : "Request Drawdown"}
                   </Button>
                 </CardContent>
               </Card>
@@ -578,6 +643,18 @@ export default function BuyerCredit() {
               </CardContent>
             </Card>
             <RiskPanel risk={risk} approvedLimit={profile.approvedLimit} />
+          </TabsContent>
+
+          <TabsContent value="remediation" className="mt-4">
+            <RemediationPanel
+              tasks={remediationTasks}
+              attempts={drawdownAttempts}
+              risk={risk}
+              availableCredit={effectiveAvailable}
+              onSubmit={submitRemediation}
+              onReview={simulateRemediationReview}
+              onRetry={retryBlockedDrawdown}
+            />
           </TabsContent>
 
 
